@@ -2930,6 +2930,27 @@ class Settings(BaseSettings):
             "stability": "tunable",
         },
     )
+    auto_authorize_backend_devices: bool = Field(
+        default=False,
+        description=(
+            "When a device that is not authorized here connects, ask the "
+            "backend (`/charge-points/register`) first. A device the backend "
+            "answers `Accepted` for is authorized without an operator; any "
+            "other answer, or an unreachable backend, leaves it on the "
+            "pending queue and the next reconnect asks again."
+        ),
+        json_schema_extra={
+            "category": "auth",
+            "impact": (
+                "On: adding a device in the backend is enough for it to join "
+                "the fleet, and `revoke` only holds while the backend does "
+                "not accept the device. Off: every new device waits for an "
+                "operator."
+            ),
+            "secret": False,
+            "stability": "tunable",
+        },
+    )
     ip_rate_limit_requests_per_minute: int = Field(
         default=100,
         description=(

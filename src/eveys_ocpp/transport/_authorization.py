@@ -12,7 +12,9 @@ Runs after the Basic Auth gate. Two branches:
 - Anything else (no row OR row exists with authorized_at IS NULL) →
   apply the IP rate limit first (unknown devices are the only surface
   where a scanner or abuser can burn our budget). If the IP is
-  allowed, add the device to the Redis pending list
+  allowed and `auto_authorize_backend_devices` is on, ask the backend:
+  a device it already accepts is authorized here without an operator.
+  Otherwise add the device to the Redis pending list
   (`cp:pending:{cp_id}`) with the pending TTL and accept the upgrade
   **flagged as pending** — the handler layer reads that flag and
   returns CALLERROR for every inbound OCPP call except BootNotification
@@ -33,12 +35,18 @@ from typing import TYPE_CHECKING
 
 from eveys_ocpp.metrics import registry as metrics_registry
 from eveys_ocpp.observability import get_logger
-from eveys_ocpp.persistence.repositories import is_authorized_cp_id
+from eveys_ocpp.persistence.db import session_scope
+from eveys_ocpp.persistence.repositories import (
+    is_authorized_cp_id,
+    mark_charge_point_authorized,
+    upsert_charge_point_boot,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from eveys_ocpp.pending_authorizations import PendingAuthorizations
+    from eveys_ocpp.platform import BackendHTTPClient
     from eveys_ocpp.transport._ip_rate_limiter import IpRateLimiter
 
 log = get_logger(__name__)
@@ -46,6 +54,7 @@ log = get_logger(__name__)
 
 # Closed enum of outcomes — bounded label set on the metric counter.
 OUTCOME_AUTHORIZED = "authorized"
+OUTCOME_BACKEND_AUTHORIZED = "backend_authorized"
 OUTCOME_PENDING_NEW = "pending_new"
 OUTCOME_PENDING_REFRESHED = "pending_refreshed"
 OUTCOME_IP_BLOCKED = "ip_blocked"
@@ -80,13 +89,15 @@ async def check_and_record_authorization(
     pending_store: PendingAuthorizations,
     ip_rate_limiter: IpRateLimiter | None,
     now: datetime,
+    backend_client: BackendHTTPClient | None = None,
 ) -> AuthorizationCheck:
     """Decide whether `cp_id` may connect.
 
     One indexed Postgres round-trip on the authorized path; one Redis
     EXISTS + one Redis SET on the pending path; plus one Redis
     INCR/EXISTS on the IP rate-limit hop. All well within the
-    upgrade's latency budget.
+    upgrade's latency budget. With `backend_client` set, an unknown
+    device also costs one backend register call.
 
     Fails closed on Postgres error (the authorized decision needs the
     DB to be truthful). Fails closed on Redis error only for the
@@ -124,6 +135,17 @@ async def check_and_record_authorization(
             )
             return AuthorizationCheck(accepted=False, is_pending=False, outcome=OUTCOME_IP_BLOCKED)
 
+    if backend_client is not None and await _authorize_from_backend(
+        cp_id=cp_id,
+        session_factory=session_factory,
+        pending_store=pending_store,
+        backend_client=backend_client,
+        now=now,
+    ):
+        return AuthorizationCheck(
+            accepted=True, is_pending=False, outcome=OUTCOME_BACKEND_AUTHORIZED
+        )
+
     # Add to Redis pending. Upsert returns the row so we can classify
     # `pending_new` vs `pending_refreshed` off the attempt counter,
     # which is what the operator sees in the pending queue.
@@ -145,3 +167,56 @@ async def check_and_record_authorization(
 
     outcome = OUTCOME_PENDING_NEW if int(row.get("attempts", 1)) == 1 else OUTCOME_PENDING_REFRESHED
     return AuthorizationCheck(accepted=True, is_pending=True, outcome=outcome)
+
+
+async def _authorize_from_backend(
+    *,
+    cp_id: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    pending_store: PendingAuthorizations,
+    backend_client: BackendHTTPClient,
+    now: datetime,
+) -> bool:
+    """Authorize `cp_id` when the backend already accepts it.
+
+    Any other answer, and any error, leaves the device on the operator's
+    pending queue; the next reconnect asks again."""
+    try:
+        row = await pending_store.get(cp_id) or {}
+        result = await backend_client.register_charge_point(
+            cp_id=cp_id,
+            vendor=row.get("vendor"),
+            model=row.get("model"),
+            firmware_version=row.get("firmware"),
+            serial_number=row.get("serial_number"),
+            boot_at=now.isoformat(),
+        )
+        if result.registration_status != "Accepted":
+            return False
+        async with session_scope(session_factory) as session:
+            await upsert_charge_point_boot(
+                session,
+                cp_id=cp_id,
+                vendor=row.get("vendor"),
+                model=row.get("model"),
+                firmware_version=row.get("firmware"),
+                serial_number=row.get("serial_number"),
+                boot_at=now,
+            )
+            await mark_charge_point_authorized(session, cp_id=cp_id, at=now)
+    except Exception as exc:
+        log.warning(
+            "authorization.backend_check_failed",
+            cp_id=cp_id,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return False
+    log.info("authorization.backend_authorized", cp_id=cp_id)
+    # The device is authorized from here on; a leftover pending row only
+    # lingers in the operator's queue until its TTL.
+    try:
+        await pending_store.remove(cp_id)
+    except Exception as exc:
+        log.warning("authorization.pending_remove_failed", cp_id=cp_id, error=str(exc))
+    return True

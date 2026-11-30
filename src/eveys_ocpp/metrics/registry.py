@@ -286,7 +286,8 @@ WS_BASIC_AUTH_TOTAL: Counter = Counter(
 WS_AUTHORIZATION_TOTAL: Counter = Counter(
     "eveys_ocpp_ws_authorization_total",
     "WS-edge device-authorization decisions. `outcome` is a closed "
-    "enum: authorized, pending_new, pending_refreshed, redis_error. "
+    "enum: authorized, backend_authorized, pending_new, "
+    "pending_refreshed, redis_error. "
     "The pending queue lives in Redis with the "
     "`pending_authorization_ttl_seconds` TTL — a `redis_error` rate "
     "means the limiter is degraded and every unknown charger is "
