@@ -12,7 +12,9 @@ future WS upgrades follow the authorized branch of `_authorization.py`.
 `reject` drops the pending row; the next Boot from the same cp_id
 restarts the pending flow. `revoke` deletes the `charge_points` row so
 the device is no longer authorized — same lockout effect as reject,
-but for a device that was previously in the fleet.
+but for a device that was previously in the fleet. With
+`auto_authorize_backend_devices` on, a revoked device comes back on its
+next connect for as long as the backend accepts it: remove it there first.
 
 All three operator actions also force-close any live WS this pod is
 hosting for the cp_id, so the charger reconnects and takes the correct

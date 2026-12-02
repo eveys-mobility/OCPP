@@ -242,3 +242,130 @@ async def test_redis_error_on_pending_upsert_fails_closed(
 
     assert result.accepted is False
     assert result.outcome == auth_mod.OUTCOME_REDIS_ERROR
+
+
+def _make_backend(status: str | Exception) -> MagicMock:
+    """Backend stub whose register call answers `status` (or raises it)."""
+    backend = MagicMock()
+    if isinstance(status, Exception):
+        backend.register_charge_point = AsyncMock(side_effect=status)
+    else:
+        backend.register_charge_point = AsyncMock(
+            return_value=MagicMock(registration_status=status)
+        )
+    return backend
+
+
+async def _check_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    backend: MagicMock | None,
+    limiter: MagicMock | None = None,
+) -> tuple[auth_mod.AuthorizationCheck, MagicMock, AsyncMock, AsyncMock]:
+    """Run the gate for a cp_id without an authorized row."""
+    monkeypatch.setattr(auth_mod, "is_authorized_cp_id", AsyncMock(return_value=False))
+    upsert_row = AsyncMock()
+    mark = AsyncMock(return_value=True)
+    monkeypatch.setattr(auth_mod, "upsert_charge_point_boot", upsert_row)
+    monkeypatch.setattr(auth_mod, "mark_charge_point_authorized", mark)
+    pending = _make_pending_store()
+    pending.get = AsyncMock(
+        return_value={"vendor": "ACME", "model": "X1", "firmware": "1.0", "serial_number": "SN1"}
+    )
+    pending.remove = AsyncMock(return_value=True)
+    result = await auth_mod.check_and_record_authorization(
+        cp_id="CP_NEW",
+        peer_ip="1.2.3.4",
+        user_agent="ua/1",
+        session_factory=_make_session_factory(),
+        pending_store=pending,
+        ip_rate_limiter=limiter,
+        now=datetime.now(UTC),
+        backend_client=backend,
+    )
+    return result, pending, upsert_row, mark
+
+
+@pytest.mark.asyncio
+async def test_device_known_to_backend_is_authorized_without_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, pending, upsert_row, mark = await _check_unknown(
+        monkeypatch, backend=_make_backend("Accepted")
+    )
+
+    assert result == auth_mod.AuthorizationCheck(
+        accepted=True, is_pending=False, outcome=auth_mod.OUTCOME_BACKEND_AUTHORIZED
+    )
+    assert upsert_row.await_args is not None
+    assert upsert_row.await_args.kwargs["vendor"] == "ACME"
+    mark.assert_awaited_once()
+    pending.remove.assert_awaited_once_with("CP_NEW")
+    pending.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["Pending", "Rejected", "", "Something", RuntimeError("backend down")],
+)
+@pytest.mark.asyncio
+async def test_device_not_confirmed_by_backend_stays_pending(
+    monkeypatch: pytest.MonkeyPatch, answer: str | Exception
+) -> None:
+    result, pending, _, mark = await _check_unknown(monkeypatch, backend=_make_backend(answer))
+
+    assert result.accepted is True
+    assert result.is_pending is True
+    mark.assert_not_awaited()
+    pending.remove.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_backend_is_not_asked_for_a_blocked_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _make_backend("Accepted")
+    result, _, _, mark = await _check_unknown(
+        monkeypatch,
+        backend=backend,
+        limiter=_make_ip_limiter(allowed=False, outcome="blocked"),
+    )
+
+    assert result.outcome == auth_mod.OUTCOME_IP_BLOCKED
+    backend.register_charge_point.assert_not_awaited()
+    mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_without_backend_client_unknown_device_stays_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _, _, mark = await _check_unknown(monkeypatch, backend=None)
+
+    assert result.is_pending is True
+    mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_authorization_write_keeps_the_pending_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(auth_mod, "is_authorized_cp_id", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        auth_mod, "upsert_charge_point_boot", AsyncMock(side_effect=RuntimeError("pg down"))
+    )
+    pending = _make_pending_store()
+    pending.get = AsyncMock(return_value=None)
+    pending.remove = AsyncMock()
+
+    result = await auth_mod.check_and_record_authorization(
+        cp_id="CP_NEW",
+        peer_ip=None,
+        user_agent=None,
+        session_factory=_make_session_factory(),
+        pending_store=pending,
+        ip_rate_limiter=None,
+        now=datetime.now(UTC),
+        backend_client=_make_backend("Accepted"),
+    )
+
+    assert result.is_pending is True
+    pending.remove.assert_not_awaited()

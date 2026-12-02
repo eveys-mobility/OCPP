@@ -236,3 +236,101 @@ async def test_ws_upgrade_accepts_with_correct_credentials(
         # immediately. The OCPP handler is exercised by the e2e suite,
         # not here.
         assert ws.subprotocol == OCPP_SUBPROTOCOL
+
+
+@pytest.mark.asyncio
+async def test_failed_handshake_leaves_no_pending_mark(running_server: int) -> None:
+    """A request that passes the gate but never becomes a WebSocket must not
+    leave its mark behind: a later connection of an authorized charger could
+    reuse it and have every call refused as pending."""
+    import base64
+    import gc
+
+    from eveys_ocpp.transport import ws_server
+
+    creds = base64.b64encode(b"CP_AUTH_TEST:secret-pw").decode("ascii")
+    for _ in range(5):
+        # A complete handshake request without the OCPP subprotocol, dropped
+        # before the server can dispatch the handler.
+        reader, writer = await asyncio.open_connection("127.0.0.1", running_server)
+        writer.write(
+            (
+                "GET /CP_AUTH_TEST HTTP/1.1\r\nHost: x\r\n" f"Authorization: Basic {creds}\r\n\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        await asyncio.wait_for(reader.read(), timeout=2)
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+    # Dropped sockets are torn down by the event loop; give it a bounded time.
+    for _ in range(50):
+        gc.collect()
+        if not ws_server._PENDING_CONNS:
+            break
+        await asyncio.sleep(0.1)
+
+    assert len(ws_server._PENDING_CONNS) == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_socket_closes_at_its_deadline() -> None:
+    """The socket was flagged pending at the upgrade and refuses every call,
+    so it is closed at the deadline whatever the database says by then."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from eveys_ocpp.transport import ws_server
+
+    connection = MagicMock()
+    connection.close = AsyncMock()
+    await ws_server._close_pending_at_deadline(connection, cp_id="CP_1", ttl_seconds=0)
+
+    connection.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.asyncio
+async def test_upgrade_asks_the_backend_only_when_enabled(
+    session_factory_with_credential: async_sessionmaker[AsyncSession], enabled: bool
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from eveys_ocpp.persistence.repositories import is_authorized_cp_id
+
+    cp_id = f"CP_NEW_{enabled}"
+    port = _free_port()
+    pending_store = MagicMock()
+    pending_store.get = AsyncMock(return_value=None)
+    pending_store.remove = AsyncMock(return_value=False)
+    pending_store.upsert = AsyncMock(return_value={"cp_id": cp_id, "attempts": 1})
+    backend = MagicMock()
+    backend.register_charge_point = AsyncMock(
+        return_value=MagicMock(registration_status="Accepted")
+    )
+    task = asyncio.create_task(
+        serve_forever(
+            session_factory=session_factory_with_credential,
+            settings=Settings(
+                ws_host="127.0.0.1", ws_port=port, auto_authorize_backend_devices=enabled
+            ),
+            pending_store=pending_store,
+            backend_client=backend,
+        )
+    )
+    try:
+        for _ in range(40):
+            try:
+                async with connect(
+                    f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=[OCPP_SUBPROTOCOL]
+                ):
+                    break
+            except OSError:
+                await asyncio.sleep(0.05)
+        async with session_factory_with_credential() as session:
+            assert await is_authorized_cp_id(session, cp_id=cp_id) is enabled
+        assert backend.register_charge_point.await_count == int(enabled)
+        assert pending_store.upsert.await_count == int(not enabled)
+    finally:
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task

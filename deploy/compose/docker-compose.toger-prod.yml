@@ -47,3 +47,5 @@ services:
       # ConnectionTimeOut 120 s (default 30): TOGER value for every charger,
       # gateway and legacy (11 Nov 2026).
       EVEYS_OCPP_OCPP_CFG_CONNECTION_TIME_OUT_SECONDS: "120"
+      # A device added in the panel joins without a Console approval.
+      EVEYS_OCPP_AUTO_AUTHORIZE_BACKEND_DEVICES: "true"

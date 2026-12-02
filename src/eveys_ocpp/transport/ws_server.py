@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+import weakref
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -40,27 +41,19 @@ log = get_logger(__name__)
 OCPP_SUBPROTOCOL = Subprotocol("ocpp1.6")
 
 
-# Handoff between `_process_request` and `_on_connect`: the set of
-# connection IDs whose upgrade was accepted but flagged as pending.
-# Keyed by `id(connection)` because that's the only stable handle
-# shared between the two callbacks. Entries are removed by
-# `_on_connect` on read; in the rare case where `_process_request`
-# accepts but `_on_connect` never runs (transport abort between
-# handshake and handler dispatch) the id sits until process restart —
-# bounded by realistic upgrade rate.
-_PENDING_CONNS: set[int] = set()
+# Handoff between `_process_request` and `_on_connect`: the connections
+# whose upgrade was accepted but flagged as pending. Weak references, so
+# the mark dies with a connection whose handshake fails after
+# `_process_request`; an `id()` would outlive it and be reused by a later
+# connection of an authorized charger.
+_PENDING_CONNS: weakref.WeakSet[ServerConnection] = weakref.WeakSet()
 
 
-async def _force_close_if_still_pending(
-    connection: ServerConnection,
-    *,
-    cp_id: str,
-    ttl_seconds: int,
-    session_factory: async_sessionmaker[AsyncSession],
+async def _close_pending_at_deadline(
+    connection: ServerConnection, *, cp_id: str, ttl_seconds: int
 ) -> None:
-    """Background task that fires `ttl_seconds` (usually 60 s via
-    `pending_ws_ttl_seconds`) after a pending WS connects and closes
-    it unless the operator has authorized in the interim.
+    """Close a pending WS `ttl_seconds` (usually 60 s via
+    `pending_ws_ttl_seconds`) after it connected.
 
     Does NOT delete the Redis pending row on close — the operator's
     decision window is much longer than the WS window (1 h vs 1 min
@@ -68,39 +61,10 @@ async def _force_close_if_still_pending(
     same pending row, and it gets a fresh 1-minute WS. The row goes
     away only via operator action or its own Redis TTL.
 
-    Rechecks Postgres at firing time rather than trusting the flag
-    stamped at upgrade time — covers the case where the operator
-    authorized right before the timer fired. If the charger has moved
-    into `charge_points` we leave the connection alone."""
-    try:
-        await asyncio.sleep(ttl_seconds)
-    except asyncio.CancelledError:
-        return
-
-    from eveys_ocpp.persistence.repositories import get_charge_point_pk
-
-    try:
-        async with session_factory() as session:
-            pk = await get_charge_point_pk(session, cp_id=cp_id)
-    except Exception as exc:
-        log.warning(
-            "authorization.pending_ttl_db_error",
-            cp_id=cp_id,
-            error_type=type(exc).__name__,
-            error=str(exc),
-        )
-        # Fail closed: a DB error at TTL expiry still terminates the
-        # connection so a pending WS can't squat past its TTL just
-        # because we couldn't read Postgres.
-        await connection.close(1008, "authorization pending TTL: db error")
-        return
-
-    if pk is not None:
-        # Operator authorized during the TTL window; the next reconnect
-        # will take the authorized branch cleanly. Leave this
-        # connection as-is.
-        return
-
+    Closes even when the device was authorized in the meantime: this
+    connection was flagged at the upgrade and refuses every call but
+    BootNotification, so the charger has to reconnect."""
+    await asyncio.sleep(ttl_seconds)
     log.info("authorization.pending_ttl_closed", cp_id=cp_id)
     await connection.close(1008, "authorization pending TTL expired")
 
@@ -241,12 +205,7 @@ async def _on_connect(
     # for already-authorized chargers. Spawn the force-close task
     # before any other awaits so the timer is armed even if the
     # connection runs long.
-    is_pending = False
-    try:
-        _PENDING_CONNS.remove(id(connection))
-        is_pending = True
-    except KeyError:
-        pass
+    is_pending = connection in _PENDING_CONNS
     deadline_task: asyncio.Task[None] | None = None
     if is_pending:
         # WS TTL (default 60 s) is separate from the Redis pending TTL
@@ -256,11 +215,8 @@ async def _on_connect(
         # the Redis row alive so an operator can still authorize during
         # the longer window. The charger's own retry drives reconnects.
         deadline_task = asyncio.create_task(
-            _force_close_if_still_pending(
-                connection,
-                cp_id=cp_id,
-                ttl_seconds=settings.pending_ws_ttl_seconds,
-                session_factory=session_factory,
+            _close_pending_at_deadline(
+                connection, cp_id=cp_id, ttl_seconds=settings.pending_ws_ttl_seconds
             ),
             name=f"auth-pending-ws-ttl-{cp_id}",
         )
@@ -516,6 +472,7 @@ async def serve_forever(
             pending_store=pending_store,
             ip_rate_limiter=ip_rate_limiter,
             now=datetime.now(UTC),
+            backend_client=backend_client if settings.auto_authorize_backend_devices else None,
         )
         metrics_registry.WS_AUTHORIZATION_TOTAL.labels(outcome=auth.outcome).inc()
         if not auth.accepted:
@@ -546,7 +503,7 @@ async def serve_forever(
         if auth.is_pending:
             # Stash for `_on_connect` to read. Logged loud so the
             # operator sees it without scraping metrics.
-            _PENDING_CONNS.add(id(connection))
+            _PENDING_CONNS.add(connection)
             log.info(
                 "ws.authorization_pending_accepted",
                 cp_id=cp_id,
