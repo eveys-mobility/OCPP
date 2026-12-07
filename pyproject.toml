@@ -10,7 +10,7 @@ authors = [{ name = "Eveys engineering" }]
 # Runtime dependencies are intentionally minimal. Each addition needs a
 # justification in the PR description.
 dependencies = [
-    "ocpp>=2.1,<2.2",              # mobilityhouse/ocpp — pinned minor; bumps need a conformance re-run. Library + bundled schemas authoritative.
+    "ocpp>=2.1,<2.3",              # mobilityhouse/ocpp — pinned minor; bumps need a conformance re-run. Library + bundled schemas authoritative.
     "websockets>=13.1",            # WS server transport
     "asyncpg>=0.30",               # async Postgres driver (hot path)
     "sqlalchemy[asyncio]>=2.0.36", # ORM for admin/CRUD paths
